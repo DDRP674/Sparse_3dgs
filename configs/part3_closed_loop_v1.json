@@ -1,0 +1,24 @@
+{
+  "rounds": 2,
+  "steps_per_round": 10000,
+  "frames_per_clip": 49,
+  "reference_endpoints_used_as_pseudo": false,
+  "generation": {
+    "width": 720,
+    "height": 480,
+    "frames": 49,
+    "steps": 50,
+    "cfg": 6.0,
+    "seed": 43,
+    "dtype": "BF16",
+    "scheduler": "DDIM"
+  },
+  "mapping": {
+    "loss": ".5 mean(real)+.5 mean(pseudo)",
+    "per_image_loss": ".85 L1 + .15 (1-SSIM)",
+    "optimizer": "SparseGaussianAdam; fresh optimizer each round",
+    "topology": "adaptive clone/split/prune",
+    "test_model_selection": false
+  },
+  "test_policy": "Fixed Part2 held-out cameras and exposure; no test gradients or selection"
+}

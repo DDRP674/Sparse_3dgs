@@ -1,0 +1,11 @@
+# Native rasterizer and simple-knn are built by setup_repositories.py.
+cupy-cuda12x==13.6.0
+meshio
+lpips
+addict
+kornia
+joblib
+timm==1.0.15
+depth-anything-3 @ git+https://github.com/ByteDance-Seed/Depth-Anything-3.git@40674546e40144452ec93035ac77d762f4b5d16f
+fused-ssim @ git+https://github.com/rahul-goel/fused-ssim@1272e21a282342e89537159e4bad508b19b34157
+graphdecoviewer @ git+https://github.com/graphdeco-inria/graphdecoviewer@i3dgs-fixes

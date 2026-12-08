@@ -1,0 +1,9 @@
+{
+  "weights": {
+    "base_model": "weights/part3/THUDM__CogVideoX-5b-I2V/a6f0f4858a8395e7429d82493864ce92bf73af11",
+    "gsfixer": "weights/part3/flow666__GSFixer/253dc3b6d83a6dcce03d6033c37ea02b83b6af27",
+    "dino": "weights/part3/facebook__dinov2-with-registers-large/e4c89a4e05589de9b3e188688a303d0f3c04d0f3",
+    "vggt": "weights/vggt_model.safetensors",
+    "blip": "weights/part3/Salesforce__blip2-opt-2.7b/59a1ef6c1e5117b3f65523d1c6066825bcf315e3"
+  }
+}

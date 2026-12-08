@@ -1,0 +1,21 @@
+{
+  "scene": "Waymo-405841",
+  "slug": "waymo405841",
+  "raw_source": "datasets/405841/FRONT/rgb",
+  "image_size_wh": [
+    960,
+    640
+  ],
+  "prepared_scene": "data/prepared/part1_B_v2/Waymo-405841",
+  "reference_cameras": "datasets/405841/cameras.json",
+  "sparse_stride": 10,
+  "sparse_count": null,
+  "part2_sparse_run": "outputs/part2/waymo405841/sparse/train",
+  "part2_sparse_evaluation": "outputs/part2/waymo405841/sparse/eval",
+  "sampling_plan": "configs/paths/waymo405841.json",
+  "methods": [
+    "original_linear",
+    "distributed_local",
+    "greedy"
+  ]
+}

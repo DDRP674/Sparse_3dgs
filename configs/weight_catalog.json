@@ -1,0 +1,109 @@
+{
+  "base_model": {
+    "repo_id": "THUDM/CogVideoX-5b-I2V",
+    "revision": "a6f0f4858a8395e7429d82493864ce92bf73af11",
+    "destination": "weights/part3/THUDM__CogVideoX-5b-I2V/a6f0f4858a8395e7429d82493864ce92bf73af11",
+    "allow_patterns": [
+      "scheduler/**",
+      "text_encoder/**",
+      "tokenizer/**",
+      "vae/**"
+    ],
+    "groups": [
+      "part3"
+    ]
+  },
+  "gsfixer": {
+    "repo_id": "flow666/GSFixer",
+    "revision": "253dc3b6d83a6dcce03d6033c37ea02b83b6af27",
+    "destination": "weights/part3/flow666__GSFixer/253dc3b6d83a6dcce03d6033c37ea02b83b6af27",
+    "allow_patterns": [
+      "*"
+    ],
+    "groups": [
+      "part3"
+    ]
+  },
+  "dino": {
+    "repo_id": "facebook/dinov2-with-registers-large",
+    "revision": "e4c89a4e05589de9b3e188688a303d0f3c04d0f3",
+    "destination": "weights/part3/facebook__dinov2-with-registers-large/e4c89a4e05589de9b3e188688a303d0f3c04d0f3",
+    "allow_patterns": [
+      "*"
+    ],
+    "groups": [
+      "part3"
+    ]
+  },
+  "vggt": {
+    "repo_id": "facebook/VGGT-1B",
+    "revision": "860abec7937da0a4c03c41d3c269c366e82abdf9",
+    "destination": "weights/vggt_download",
+    "allow_patterns": [
+      "model.safetensors"
+    ],
+    "groups": [
+      "part1",
+      "part3"
+    ],
+    "sha256": "f164acf60724910d8fe1578bb499d800850c7bb0948db7555c413f9fbe60467e",
+    "filename": "model.safetensors",
+    "link": "weights/vggt_model.safetensors"
+  },
+  "blip": {
+    "repo_id": "Salesforce/blip2-opt-2.7b",
+    "revision": "59a1ef6c1e5117b3f65523d1c6066825bcf315e3",
+    "destination": "weights/part3/Salesforce__blip2-opt-2.7b/59a1ef6c1e5117b3f65523d1c6066825bcf315e3",
+    "allow_patterns": [
+      "*"
+    ],
+    "groups": [
+      "part3"
+    ]
+  },
+  "omega": {
+    "repo_id": "facebook/VGGT-Omega",
+    "revision": "1041e80fc0e911235d3426b0a3d9a81075111a53",
+    "destination": "weights/omega416",
+    "allow_patterns": [
+      "vggt_omega_1b_416_reproduce.pt"
+    ],
+    "groups": [
+      "part1"
+    ],
+    "sha256": "e900833330eb0e570e10543e6108d0dd704fa7c8dbc32738a645987875298896",
+    "filename": "vggt_omega_1b_416_reproduce.pt"
+  },
+  "da3": {
+    "repo_id": "ByteDance-Seed/DA3-BASE",
+    "revision": "f4a6c9b3c95e41c82048423d3493a81ec3fa810e",
+    "destination": "weights/da3",
+    "groups": [
+      "part2"
+    ]
+  },
+  "da2": {
+    "url": "https://huggingface.co/depth-anything/Depth-Anything-V2-Small/resolve/main/depth_anything_v2_vits.pth",
+    "sha256": "715fade13be8f229f8a70cc02066f656f2423a59effd0579197bbf57860e1378",
+    "destination": "third_party/i3dgs/models/depth_anything_v2_vits.pth",
+    "groups": [
+      "part2"
+    ]
+  },
+  "had": {
+    "url": "https://drive.usercontent.google.com/download?id=1004LRTsUr0k1D42Ivcg2Q2Zbzjx2mVCg&export=download&confirm=t",
+    "sha256": "dd272986eaded1eee8058af4cc619ec94c0dab320942e2549db6d1ea84a2acce",
+    "destination": "weights/part3/HAD/LVSM_decoder_only_conf_Resi_unet_512/ckpt_0000000000010000.pt",
+    "groups": [
+      "had"
+    ]
+  },
+  "vlm": {
+    "repo_id": "Qwen/Qwen3-VL-8B-Instruct",
+    "revision": "0c351dd01ed87e9c1b53cbc748cba10e6187ff3b",
+    "destination": "weights/qwen3vl",
+    "groups": [
+      "vlm"
+    ]
+  }
+}

@@ -1,0 +1,23 @@
+# Shared, tested Python 3.11 stack. Install the CUDA-specific torch wheel as in README.
+torch==2.6.0
+torchvision==0.21.0
+numpy==1.26.4
+scipy==1.10.1
+Pillow>=10,<14
+pycolmap==4.2.1
+matplotlib==3.7.5
+opencv-python==4.10.0.84
+imageio==2.35.1
+imageio-ffmpeg>=0.5,<0.7
+av==12.3.0
+tqdm>=4.66,<5
+einops==0.8.0
+safetensors>=0.4,<1
+tensorboard==2.14.0
+huggingface-hub==0.36.0
+packaging
+plyfile
+ninja
+setuptools
+wheel
+PyYAML

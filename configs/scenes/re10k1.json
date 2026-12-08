@@ -1,0 +1,21 @@
+{
+  "scene": "Re10k-1",
+  "slug": "re10k1",
+  "raw_source": "datasets/Re10k-1/images",
+  "image_size_wh": [
+    256,
+    256
+  ],
+  "prepared_scene": "data/prepared/part1_B_v2/Re10k-1",
+  "reference_cameras": "datasets/Re10k-1/cameras.json",
+  "sparse_stride": 30,
+  "sparse_count": null,
+  "part2_sparse_run": "outputs/part2/re10k1/sparse/train",
+  "part2_sparse_evaluation": "outputs/part2/re10k1/sparse/eval",
+  "sampling_plan": "configs/paths/re10k1.json",
+  "methods": [
+    "original_linear",
+    "distributed_local",
+    "greedy"
+  ]
+}

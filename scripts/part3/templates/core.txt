@@ -1,0 +1,409 @@
+"""Frozen-camera GSFixer map refinement. Each epoch is evaluated immediately.
+
+Uses the original i3dgs sparse Adam kernel, fixed R0 test cameras/exposure and
+fixed root topology. No test-based selection, camera fitting or LPIPS in loop.
+"""
+import argparse
+from contextlib import contextmanager
+import datetime as dt
+import hashlib
+import json
+import os
+from pathlib import Path
+import random
+import shutil
+import subprocess
+import sys
+import time
+import traceback
+
+ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT / 'scripts'))
+import numpy as np
+from PIL import Image, ImageDraw
+import torch
+import torch.nn.functional as F
+from evaluate_part2_i3dgs import (SceneModel, GaussianRasterizationSettings,
+    GaussianRasterizer, projection, gs_module, render_reference, GS)
+from reference_camera import sensor_grid
+from scene.optimizers import SparseGaussianAdam
+
+BASE = ROOT / 'outputs/part2/dl3dv2/sparse/train'
+R0 = BASE / 'checkpoints/epoch_0300'
+EVAL = ROOT / 'outputs/part2/dl3dv2/sparse/eval'
+KEYS = ('xyz', 'f_dc', 'f_rest', 'scaling', 'rotation', 'opacity')
+LR = dict(xyz=5e-5, f_dc=.01, f_rest=.01/20, scaling=.02, rotation=.005, opacity=.1)
+RENDER_REPEATABILITY_MAX_ATOL = 1/255
+RENDER_REPEATABILITY_MEAN_ATOL = 1e-5
+RENDER_REPEATABILITY_P999_ATOL = 1e-4
+
+def now(): return dt.datetime.now().astimezone().isoformat()
+def read(p): return json.loads(Path(p).read_text())
+def sha(p):
+    h = hashlib.sha256()
+    with open(p, 'rb') as f:
+        for b in iter(lambda: f.read(1024*1024), b''): h.update(b)
+    return h.hexdigest()
+def write(p, obj):
+    p = Path(p); p.parent.mkdir(parents=True, exist_ok=True)
+    tmp = p.with_name(p.name + '.tmp'); tmp.write_text(json.dumps(obj, indent=2, ensure_ascii=False)); os.replace(tmp, p)
+def append(p, row):
+    with open(p, 'a') as f: f.write(json.dumps(row, ensure_ascii=False) + '\n')
+def sync(): torch.cuda.synchronize()
+def rgb(p): return torch.from_numpy(np.array(Image.open(p).convert('RGB')).copy()).permute(2,0,1).float().div_(255)
+def checked_render_repeatability(a,b):
+    delta=(a-b).abs()
+    repeatability=dict(mean=float(delta.mean()),p999=float(torch.quantile(delta,0.999)),maximum=float(delta.max()))
+    assert repeatability['mean']<RENDER_REPEATABILITY_MEAN_ATOL,repeatability
+    assert repeatability['p999']<RENDER_REPEATABILITY_P999_ATOL,repeatability
+    assert repeatability['maximum']<RENDER_REPEATABILITY_MAX_ATOL,repeatability
+    return repeatability
+
+class View:
+    def __init__(self,row,with_image=True):
+        self.row=row; self.name=row['name']; K=np.array(row['K']);self.K=K
+        self.output_w,self.output_h=256,256
+        self.view=torch.tensor(row['world_to_camera'],dtype=torch.float32,device='cuda').T.contiguous()
+        self.corr=torch.tensor(row['colour_corr'],dtype=torch.float32,device='cuda')
+        self.center=-(self.view[:3,:3]@self.view[3,:3])
+        self.render_K=K.copy();self.render_w,self.render_h=self.output_w,self.output_h;self.sensor_grid=None
+        if 'distortion_opencv' in row:
+            grid,self.render_w,self.render_h,self.sensor_roundtrip_error_px=sensor_grid(
+                K,row['distortion_opencv'],self.output_w,self.output_h)
+            self.sensor_grid=torch.from_numpy(grid)[None].to('cuda')
+            self.render_K[:2,2]=[(self.render_w-1)/2,(self.render_h-1)/2]
+        self.P=torch.tensor(projection(self.render_K,self.render_w,self.render_h),dtype=torch.float32,device='cuda').T.contiguous()
+        self.target=rgb(ROOT/row['image']).cuda() if with_image else None
+    def render(self,model):
+        xyz,op,dc,rest,scale,rot=model._prepare_render_params(False,1.)
+        settings=GaussianRasterizationSettings(image_height=self.render_h,image_width=self.render_w,
+            tanfovx=self.render_w/(2*self.render_K[0,0]),tanfovy=self.render_h/(2*self.render_K[1,1]),bg=torch.zeros(3,device='cuda'),
+            scale_modifier=1.,projmatrix=self.P,sh_degree=model.active_sh_degree,campos=self.center,prefiltered=False,debug=False)
+        raw,_,_,radii=GaussianRasterizer(settings)(xyz,torch.zeros_like(xyz),torch.sigmoid(op),dc,rest,
+            torch.exp(scale),F.normalize(rot,dim=-1),self.view)
+        if self.sensor_grid is not None:raw=F.grid_sample(raw[None],self.sensor_grid,mode='bilinear',padding_mode='zeros',align_corners=True)[0]
+        pred=(self.corr[:,:3]@raw.flatten(1)+self.corr[:,3:4]).reshape(3,self.output_h,self.output_w).clamp(0,1)
+        return pred,radii>0
+
+class Trainer:
+    def __init__(self,a):
+        self.a=a; self.out=a.out.resolve();self.out.mkdir(parents=True,exist_ok=False)
+        self.start=time.perf_counter();self.process_start=self.start;self.times={};self.step=0;self.epoch=0;self.order=[];self.cursor=0
+        self.state=dict(status='initializing',started_at=now(),command=[sys.executable,*sys.argv],run_id=self.out.name,
+            scene='DL3DV-2',round=1,steps_requested=a.steps,manifest=str(a.manifest),source_sha256=sha(__file__),
+            test_model_selection=False,background='black, matching fixed evaluation renderer',optimizer='i3dgs native sparse Adam',
+            loss='(L_real+.5*L_pseudo)/1.5; L=.85L1+.15(1-SSIM)',camera_and_exposure='frozen',topology='fixed37900 roots',
+            gradient_fallback='user approved: if pseudo accumulated gradient is nonfinite, restore real-only gradient for the entire affected Gaussian; stop on nonfinite real gradient',
+            gradient_fallback_events=0,gradient_fallback_gaussian_updates=0)
+        self.flush();shutil.copy2(__file__,self.out/'trainer.py.snapshot')
+        shutil.copy2(ROOT/'configs/part3_closed_loop_v1.json',self.out/'approved_config.json')
+        self.man=read(a.manifest);shutil.copy2(a.manifest,self.out/'input_manifest.json')
+        self.state['manifest_sha256']=sha(a.manifest)
+        repo=ROOT/'third_party/i3dgs'
+        if (repo/'.git').exists():commit=subprocess.check_output(['git','-C',str(repo),'rev-parse','HEAD'],text=True).strip()
+        else:commit=(repo/'SOURCE_COMMIT.txt').read_text().strip()
+        self.state['environment']=dict(torch=torch.__version__,cuda=torch.version.cuda,gpu=subprocess.check_output(
+            ['nvidia-smi','--query-gpu=name,memory.total,driver_version','--format=csv,noheader'],text=True).strip(),i3dgs_commit=commit)
+        renderer=sys.modules['diff_gaussian_rasterization']
+        self.state['renderer']=dict(python_path=renderer.__file__,binary_path=renderer._C.__file__,
+            binary_sha256=sha(renderer._C.__file__),isolated_zero_gradient_guard='PART3_STABLE_RASTERIZER' in os.environ)
+        subprocess.run([sys.executable,'-m','pip','freeze'],stdout=open(self.out/'environment.freeze.txt','w'),check=True)
+        random.seed(0);np.random.seed(0);torch.manual_seed(0);torch.cuda.manual_seed_all(0)
+        with self.stage('model_and_input_loading'):
+            for p,digest in self.man['source_hashes'].items(): assert sha(ROOT/p)==digest,p
+            self.model,self.opt=load_model(ROOT/self.man['baseline'])
+            self.groups={g:[View(x) for x in self.man[g]] for g in ('real','test','pseudo')}
+            self.trajectories=[[View(x,False) for x in clip] for clip in self.man['trajectories']]
+            for rows in (self.man[g] for g in ('real','test','pseudo')):
+                for r in rows: assert sha(ROOT/r['image'])==r['sha256'],r['image']
+            self.ssim=gs_module('p3_fixed_ssim',GS/'utils/loss_utils.py').ssim
+        self.retained=[];self.curve=[];self.flush()
+        if a.resume:
+            with self.stage('checkpoint_restore'):
+                saved=torch.load(a.resume/'resume.pt',weights_only=False)
+                assert saved['manifest_sha256']==self.state['manifest_sha256']
+                # PLY supplies all topology/cameras; raw tensors and moments are exact resume authority.
+                del self.model,self.opt;torch.cuda.empty_cache()
+                self.model,self.opt=load_model(a.resume)
+                with torch.no_grad():
+                    for k,d in saved['params'].items():
+                        for f,t in d.items():self.opt.params[k][f].copy_(t.to('cuda'))
+                self.step=saved['global_step'];self.epoch=saved['epoch'];self.order=saved['order'];self.cursor=saved['cursor']
+                self.state['gradient_fallback_events']=saved.get('gradient_fallback_events',0)
+                self.state['gradient_fallback_gaussian_updates']=saved.get('gradient_fallback_gaussian_updates',0)
+                self.times.update(saved['timings_seconds']);random.setstate(saved['python_rng']);np.random.set_state(saved['numpy_rng'])
+                self.start-=saved.get('cumulative_wall_seconds',0)
+                torch.set_rng_state(saved['torch_rng']);torch.cuda.set_rng_state_all(saved['cuda_rng'])
+                self.state['resume_from']=str(a.resume.resolve())
+                old_curve=a.resume.parents[1]/'curve.jsonl'
+                self.curve=[read_line for line in old_curve.read_text().splitlines() if (read_line:=json.loads(line))['global_step']<=self.step]
+                for row in self.curve:append(self.out/'curve.jsonl',row)
+                self.state['inherited_curve']=str(old_curve)
+                # Keep the validated source point and its predecessor in the same
+                # rolling retention set; evict only after a new point and all
+                # associated trajectory videos have been validated.
+                candidates=sorted(p.resolve() for p in a.resume.parent.glob('R1_step*')
+                    if p.is_dir() and int(p.name.removeprefix('R1_step'))<=self.step
+                    and (p/'validation.json').exists() and read(p/'validation.json')['passed'])
+                assert candidates and candidates[-1].resolve()==a.resume.resolve()
+                self.retained=candidates[-2:]
+                for old_preview in (a.resume.parents[1]/'previews').glob('R1_step*'):
+                    if old_preview.is_dir() and (old_preview/'validation.json').exists() and read(old_preview/'validation.json')['passed']:
+                        dest=self.out/'previews'/old_preview.name;dest.parent.mkdir(parents=True,exist_ok=True)
+                        if not dest.exists():dest.symlink_to(os.path.relpath(old_preview.resolve(),dest.parent),target_is_directory=True)
+                self.state['inherited_previews_from']=str(a.resume.parents[1]/'previews')
+    def flush(self):
+        self.state.update(global_step=self.step,epoch=self.epoch,updated_at=now(),timings_seconds=self.times,
+            optimization_seconds=self.times.get('optimization',0),wall_seconds=time.perf_counter()-self.start,
+            process_wall_seconds=time.perf_counter()-self.process_start,
+            wall_definition='cumulative successful branch through resume checkpoint plus current process; failed tails charged to their original runs')
+        write(self.out/'run.json',self.state)
+        write(ROOT/'outputs/current_part3_mapping.json',dict(self.state,run_path=str(self.out.relative_to(ROOT))))
+    @contextmanager
+    def stage(self,name):
+        sync();t=time.perf_counter()
+        try: yield
+        finally:
+            sync();self.times[name]=self.times.get(name,0)+time.perf_counter()-t
+    def loss(self,pred,target):
+        l1=(pred-target).abs().mean();ss=self.ssim(pred[None],target[None]);return .85*l1+.15*(1-ss),l1,ss
+    def update(self,real,pseudo):
+        self.opt.zero_grad();visible=None
+        real_grad={}
+        for group,v,weight in [('real',real,1/1.5),('pseudo',pseudo,.5/1.5)]:
+            pred,vis=v.render(self.model);loss,_,_=self.loss(pred,v.target)
+            assert bool(torch.isfinite(loss));(loss*weight).backward()
+            visible=vis if visible is None else visible|vis
+            if group=='real':
+                for k in KEYS:
+                    grad=self.opt.params[k]['val'].grad
+                    if grad is None or not bool(torch.isfinite(grad).all()):
+                        raise FloatingPointError(f'Nonfinite or missing real gradient: {k}, step {self.step}, view {real.name}; no fallback applied')
+                    real_grad[k]=grad.detach().clone()
+        bad_rows=torch.zeros(self.model.hierarchy.active_gaussians_count,device='cuda',dtype=torch.bool)
+        for k in KEYS:
+            grad=self.opt.params[k]['val'].grad
+            if grad is None:raise FloatingPointError(f'Missing accumulated gradient: {k}, step {self.step}')
+            bad_rows |= ~torch.isfinite(grad).reshape(len(grad),-1).all(1)
+        if bool(bad_rows.any()):
+            ids=bad_rows.nonzero().flatten().cpu().tolist()
+            before={k:int((~torch.isfinite(self.opt.params[k]['val'].grad)).sum()) for k in KEYS}
+            for k in KEYS:self.opt.params[k]['val'].grad[bad_rows]=real_grad[k][bad_rows]
+            event=dict(time=now(),global_step_before_update=self.step,update_number=self.step+1,real=real.name,pseudo=pseudo.name,
+                affected_gaussian_indices=ids,affected_count=len(ids),nonfinite_elements_before=before,
+                method='pseudo gradient excluded for affected Gaussians; real gradient retained',exact_pseudo_gradient=False)
+            append(self.out/'gradient_fallback_events.jsonl',event)
+            self.state['gradient_fallback_events']+=1;self.state['gradient_fallback_gaussian_updates']+=len(ids)
+            print(f'Gradient fallback at update {self.step+1}: {len(ids)} Gaussians, pseudo {pseudo.name}',flush=True)
+        for k in KEYS:
+            grad=self.opt.params[k]['val'].grad
+            if grad is None or not bool(torch.isfinite(grad).all()):
+                bad=None if grad is None else ~torch.isfinite(grad)
+                rows=None if bad is None else bad.reshape(len(bad),-1).any(1)
+                report=dict(global_step=self.step,parameter=k,gradient_missing=grad is None,
+                    bad_elements=None if bad is None else int(bad.sum()),bad_gaussians=None if rows is None else int(rows.sum()),
+                    bad_visible_gaussians=None if rows is None else int((rows&visible).sum()),
+                    real=real.name,pseudo=pseudo.name,
+                    all_parameter_finite={key:bool(torch.isfinite(d['val']).all()) for key,d in self.opt.params.items()})
+                write(self.out/'gradient_incident.json',report)
+                torch.save(dict(report=report,real=real.row,pseudo=pseudo.row,
+                    parameters={key:{f:t.detach().cpu() for f,t in d.items() if torch.is_tensor(t)} for key,d in self.opt.params.items()},
+                    gradients={key:None if d['val'].grad is None else d['val'].grad.detach().cpu() for key,d in self.opt.params.items()},
+                    visibility=visible.detach().cpu()),self.out/'gradient_incident.pt')
+                raise FloatingPointError(json.dumps(report))
+        self.opt.step(visible,self.model.hierarchy.active_gaussians_count)
+    def preflight(self):
+        with self.stage('preflight'):
+            v=self.groups['real'][0]
+            with torch.no_grad():
+                pred,_=v.render(self.model)
+                raw=render_reference(self.model,v.K,256,256,v.row['world_to_camera'])
+                ref=(v.corr[:,:3]@raw.flatten(1)+v.corr[:,3:4]).reshape(3,256,256).clamp(0,1)
+                repeatability=checked_render_repeatability(pred,ref)
+            saved={k:{f:t.detach().clone() for f,t in d.items() if torch.is_tensor(t)} for k,d in self.opt.params.items()}
+            self.update(v,self.groups['pseudo'][0])
+            norms={k:float(d['val'].grad.norm()) for k,d in self.opt.params.items()}
+            assert all(x>0 for x in norms.values())
+            changed=any(not torch.equal(d['val'],saved[k]['val']) for k,d in self.opt.params.items());assert changed
+            with torch.no_grad():
+                for k,d in saved.items():
+                    for f,t in d.items():self.opt.params[k][f].copy_(t)
+            self.opt.zero_grad()
+            assert sha(ROOT/self.man['baseline']/'metadata.json')==self.man['source_hashes'][self.man['baseline']+'/metadata.json']
+            write(self.out/'preflight.json',dict(passed=True,reference_render_repeatability=repeatability,gradient_norms=norms,
+                gaussian_update_verified=changed,parameters_restored_after_probe=True,fixed_test_alignment=str(EVAL/'alignment.json'),
+                only_primitive_parameters_in_optimizer=list(self.opt.params),gaussian_count=self.model.hierarchy.active_gaussians_count))
+    @torch.no_grad()
+    def evaluate(self):
+        t=time.perf_counter();results={};per_view={}
+        with self.stage('epoch_evaluation'):
+            for group,views in self.groups.items():
+                rows=[]
+                for v in views:
+                    p,_=v.render(self.model);loss,l1,ss=self.loss(p,v.target)
+                    rows.append(dict(name=v.name,loss=float(loss),L1=float(l1),SSIM=float(ss)))
+                results[group]={k:float(np.mean([r[k] for r in rows])) for k in ('loss','L1','SSIM')};per_view[group]=rows
+        row=dict(round=1,epoch=self.epoch,global_step=self.step,checkpoint=f'R1_step{self.step:06d}',
+            optimization_seconds=self.times.get('optimization',0),evaluation_seconds=time.perf_counter()-t,
+            wall_seconds=time.perf_counter()-self.start,counts={k:len(v) for k,v in self.groups.items()},**results)
+        if self.step==0:
+            baseline=read(EVAL/'summary.json')
+            for g,b in [('real','train'),('test','test')]:
+                assert abs(results[g]['loss']-baseline[b]['loss'])<1e-5,(g,results[g],baseline[b])
+        append(self.out/'curve.jsonl',row);append(self.out/'per_view_loss.jsonl',dict(global_step=self.step,epoch=self.epoch,sets=per_view))
+        self.curve.append(row);self.state['last_evaluation']=row;self.flush()
+        print(f'R1 step {self.step}/{self.a.steps} epoch {self.epoch} | real {results["real"]["loss"]:.6f} test {results["test"]["loss"]:.6f} pseudo {results["pseudo"]["loss"]:.6f}',flush=True)
+        if self.epoch%10==0 or self.step==self.a.steps:self.plot()
+    def plot(self):
+        import matplotlib;matplotlib.use('Agg')
+        import matplotlib.pyplot as plt
+        fig,axs=plt.subplots(1,2,figsize=(13,4))
+        for ax,x,label in zip(axs,['global_step','optimization_seconds'],['Cumulative optimization steps','Optimization wall time (s), excluding evaluation']):
+            for group,title in [('real','train: original sparse real11'),('test','heldout test39')]:
+                ax.plot([r[x] for r in self.curve],[r[group]['loss'] for r in self.curve],label=title)
+            ax.set(xlabel=label,ylabel='Loss = .85 L1 + .15 (1-SSIM)');ax.legend();ax.grid(alpha=.2)
+        fig.tight_layout();fig.savefig(self.out/'loss_curves.png',dpi=150);plt.close(fig)
+    def checkpoint(self):
+        name=f'R1_step{self.step:06d}';dest=self.out/'checkpoints'/name;tmp=dest.with_name(name+'.writing');tmp.mkdir(parents=True)
+        with self.stage('checkpoint_save_and_readback'):
+            self.model.hierarchy.save_ply(str(tmp/'hierarchy.ply'));shutil.copy2(ROOT/self.man['baseline']/'metadata.json',tmp/'metadata.json')
+            payload=dict(global_step=self.step,epoch=self.epoch,order=self.order,cursor=self.cursor,timings_seconds=self.times.copy(),
+                cumulative_wall_seconds=time.perf_counter()-self.start,
+                gradient_fallback_events=self.state['gradient_fallback_events'],gradient_fallback_gaussian_updates=self.state['gradient_fallback_gaussian_updates'],
+                manifest_sha256=self.state['manifest_sha256'],params={k:{f:t.detach().cpu() for f,t in d.items() if torch.is_tensor(t)} for k,d in self.opt.params.items()},
+                python_rng=random.getstate(),numpy_rng=np.random.get_state(),torch_rng=torch.get_rng_state(),cuda_rng=torch.cuda.get_rng_state_all(),
+                betas=self.opt.betas,eps=self.opt.eps,round=1,metadata=read(tmp/'metadata.json'))
+            torch.save(payload,tmp/'resume.pt');loaded=torch.load(tmp/'resume.pt',weights_only=False)
+            for k,d in payload['params'].items():
+                for f,t in d.items():assert torch.equal(t,loaded['params'][k][f]),(k,f)
+            # Full independent PLY load/render verifies the actual deliverable, not just the pickle.
+            check,checkopt=load_model(tmp)
+            with torch.no_grad():
+                v=self.groups['real'][0];a,_=v.render(self.model);b,_=v.render(check)
+                repeatability=checked_render_repeatability(a,b)
+            del check,checkopt;torch.cuda.empty_cache()
+            write(tmp/'validation.json',dict(passed=True,resume_tensors_equal=True,ply_reload_repeatability=repeatability,
+                metadata_unchanged=sha(tmp/'metadata.json')==sha(ROOT/self.man['baseline']/'metadata.json')))
+            os.replace(tmp,dest)
+        self.videos(name)
+        self.retained.append(dest)
+        while len(self.retained)>2:self.delete_checkpoint(self.retained.pop(0),'rolling latest+previous; videos validated')
+        self.state['latest_checkpoint']=str(dest.relative_to(ROOT));self.flush()
+    def delete_checkpoint(self,p,reason):
+        rows=[dict(path=str(f.relative_to(ROOT)),bytes=f.stat().st_size,sha256=sha(f)) for f in p.rglob('*') if f.is_file()]
+        append(self.out/'checkpoint_cleanup.jsonl',dict(time=now(),reason=reason,files=rows));shutil.rmtree(p)
+    @torch.no_grad()
+    def final_evaluation(self):
+        """Independently reload the delivered map; metrics once, no test selection."""
+        dest=self.out/'checkpoints'/f'R1_step{self.step:06d}'
+        with self.stage('final_independent_model_load'):
+            model,opt=load_model(dest)
+            self.ssim=gs_module('p3_final_fixed_ssim',GS/'utils/loss_utils.py').ssim
+            image_utils=gs_module('p3_final_psnr',GS/'utils/image_utils.py')
+            sys.path.append(str(GS))
+            from lpipsPyTorch.modules.lpips import LPIPS
+            metric=LPIPS(net_type='vgg',version='0.1').cuda().eval()
+        summaries={}
+        with self.stage('final_independent_metrics_and_comparisons'):
+            for group in ('real','test'):
+                folder=self.out/'final'/group;folder.mkdir(parents=True)
+                (folder/'renders').mkdir();(folder/'gt').mkdir();rows=[];pairs=[]
+                for v in self.groups[group]:
+                    pred,_=v.render(model);loss,l1,ss=self.loss(pred,v.target)
+                    quant=pred.mul(255).add(.5).clamp(0,255).byte();p=quant.float()[None]/255
+                    rows.append(dict(name=v.name,loss=float(loss),L1=float(l1),unquantized_SSIM=float(ss),
+                        PSNR=float(image_utils.psnr(p,v.target[None]).mean()),SSIM=float(self.ssim(p,v.target[None])),
+                        LPIPS=float(metric(p,v.target[None]).mean())))
+                    rendered=Image.fromarray(quant.permute(1,2,0).cpu().numpy());original=Image.open(ROOT/v.row['image']).convert('RGB')
+                    rendered.save(folder/'renders'/v.name);original.save(folder/'gt'/v.name)
+                    # Verify final independent reload against live training parameters for every final view.
+                    live,_=v.render(self.model);checked_render_repeatability(pred,live)
+                    if len(pairs)<6:pairs.append((v.name,original,rendered))
+                write(folder/'per_view.json',rows)
+                summaries[group]={k:float(np.mean([r[k] for r in rows])) for k in ('loss','L1','unquantized_SSIM','PSNR','SSIM','LPIPS')}
+                sheet=Image.new('RGB',(512,280*len(pairs)),'white');d=ImageDraw.Draw(sheet)
+                for j,(name,original,rendered) in enumerate(pairs):
+                    d.text((4,j*280+3),f'{group} / {name} / Original | R1 reconstructed',fill='black')
+                    sheet.paste(original,(0,j*280+24));sheet.paste(rendered,(256,j*280+24))
+                sheet.save(folder/'comparison.jpg')
+            base=read(EVAL/'summary.json')
+            summary=dict(round=1,checkpoint=str(dest.relative_to(ROOT)),**summaries,pose=base['pose'],
+                pose_note='unchanged: all camera parameters frozen, reuse R0 alignment',baseline=base,
+                test_model_selection=False,train_scope='original registered sparse real11, excluding pseudo frames',test_count=39,
+                gradient_fallback_events=self.state['gradient_fallback_events'],gradient_fallback_gaussian_updates=self.state['gradient_fallback_gaussian_updates'],
+                gradient_fallback_description=self.state['gradient_fallback'],
+                quality_inputs='PNG-equivalent uint8 RGB',loss_definition='.85 L1+.15(1-SSIM), raw RGB')
+            write(self.out/'final/summary.json',summary)
+            import matplotlib;matplotlib.use('Agg')
+            import matplotlib.pyplot as plt
+            fig,axs=plt.subplots(1,3,figsize=(12,4))
+            for ax,key in zip(axs,['PSNR','SSIM','LPIPS']):
+                values=[base['test'][key],summaries['test'][key]];ax.bar(['R0','R1'],values,color=['gray','steelblue'])
+                ax.set_title(key+(' (lower better)' if key=='LPIPS' else ' (higher better)'))
+                for i,x in enumerate(values):ax.text(i,x,f'{x:.4f}',ha='center',va='bottom')
+            fig.tight_layout();fig.savefig(self.out/'final/test_metrics.png',dpi=150);plt.close(fig)
+            write(self.out/'final/validation.json',dict(passed=True,independent_reload_all50_views_match=True,
+                train_count=11,test_count=39,test_camera_file_sha256=sha(EVAL/'test_exposure_and_cameras.json'),
+                no_test_fit=True,metadata_equal=sha(dest/'metadata.json')==sha(R0/'metadata.json')))
+        # Only final point is needed once evaluation and all trajectory previews pass.
+        for p in list(self.retained):
+            if p!=dest:self.delete_checkpoint(p,'final map reloaded and all50 metrics/previews verified; keep fixed R1 only')
+        self.retained=[dest]
+        (self.out/'README.md').write_text(
+            f'# PART3 DL3DV-2 / R1\n\n11张原始真实图 + 329张修复图；固定相机/曝光/37900个高斯根节点。{self.a.steps:,}步，无测试选模。'+('该运行仅为工程探针，不作为正式实验。' if self.a.steps!=10000 else '')+'\n\n'
+            '## 1. 实时训练/测试 loss\n\n![Loss](loss_curves.png)\n\n每个真实图epoch（11步）后立即评价真实11、测试39、生成329；末尾不完整epoch亦评价。横轴分别为真实累计优化步数、剔除评价/保存/视频开销的同步优化墙钟。\n\n'
+            '## 2. 最终测试指标\n\n![Metrics](final/test_metrics.png)\n\n详细指标及保持不变的位姿指标见 [summary](final/summary.json)。无独立验证集，不以测试loss选模。\n\n'
+            '## 3. 测试原图与重建\n\n![Test](final/test/comparison.jpg)\n\n范围：固定留出测试集按清单前6张，完整39张在 final/test/。\n\n'
+            '## 4. 训练原图与重建\n\n![Train](final/real/comparison.jpg)\n\n范围：原始稀疏注册训练帧按清单前6张，完整11张在 final/real/；不含生成帧。\n\n'
+            '## 全轨迹预览与记录\n\n每1000步的7段×49帧纯地图视频在 previews/，恢复点清理后视频仍保留。最终模型在 checkpoints/；逐epoch数据 curve.jsonl、逐图loss per_view_loss.jsonl、配置 approved_config.json、硬件/计时 run.json、清理审计 checkpoint_cleanup.jsonl。\n')
+        self.state.update(status='completed',finished_at=now(),final_summary=str((self.out/'final/summary.json').relative_to(ROOT)))
+        measured=sum(self.times.values());total=time.perf_counter()-self.start
+        write(self.out/'timing.json',dict(total_wall_seconds=total,stages_seconds=self.times,unallocated_overhead_seconds=total-measured,
+            fraction_of_total={k:v/total for k,v in self.times.items()},boundary='synchronized wall-clock; optimization excludes evaluation/checkpoint/preview'))
+        self.flush()
+    @torch.no_grad()
+    def videos(self,name):
+        import imageio.v2 as imageio
+        out=self.out/'previews'/name;out.mkdir(parents=True)
+        with self.stage('checkpoint_all7_render_encode_validate'):
+            thumbs=[];links=[]
+            for j,clip in enumerate(self.trajectories,1):
+                frames=[]
+                for v in clip:
+                    p,_=v.render(self.model);im=Image.fromarray(p.mul(255).add(.5).clamp(0,255).byte().permute(1,2,0).cpu().numpy())
+                    ImageDraw.Draw(im).text((5,5),f'{name} clip{j} f{v.row["frame"]}',fill='white',stroke_fill='black',stroke_width=1)
+                    frames.append(np.array(im))
+                for ext,codec in [('mp4','libx264'),('webm','libvpx-vp9')]:
+                    p=out/f'clip{j:02d}.{ext}'
+                    writer=imageio.get_writer(p,fps=12,codec=codec,macro_block_size=1,ffmpeg_log_level='error',
+                        output_params=['-crf','23'] if ext=='mp4' else ['-crf','32','-b:v','0'])
+                    try:
+                        for im in frames:writer.append_data(im)
+                    finally:writer.close()
+                    reader=imageio.get_reader(p);count=sum(1 for _ in reader);reader.close();assert count==49,(p,count)
+                thumbs.append(Image.fromarray(frames[24]));links.append(f'<h2>Clip {j}</h2><video controls preload="none" width="400"><source src="clip{j:02d}.webm" type="video/webm"><source src="clip{j:02d}.mp4" type="video/mp4"></video>')
+            sheet=Image.new('RGB',(256*4,256*2),'white')
+            for i,im in enumerate(thumbs):sheet.paste(im,((i%4)*256,(i//4)*256))
+            sheet.save(out/'all7.jpg')
+            (out/'index.html').write_text('<meta charset="utf-8"><h1>'+name+'</h1><p>All 7 fixed trajectories; all49 frames rendered, including endpoints. No real RGB substitution.</p><img width="1000" src="all7.jpg">'+''.join(links))
+            write(out/'validation.json',dict(passed=True,clips=7,frames_per_clip=49,formats=['H264 MP4','VP9 WebM'],all_frames_decoded=True,pure_map_render=True))
+    def run(self):
+        try:
+            if not self.a.resume:self.preflight()
+            if self.a.preflight_only:
+                self.state['status']='preflight_passed';self.flush();return
+            self.state['status']='running'
+            if not self.a.resume:self.evaluate()
+            while self.step<self.a.steps:
+                if self.cursor==len(self.order):self.order=list(range(len(self.groups['real'])));random.shuffle(self.order);self.cursor=0
+                with self.stage('optimization'):
+                    real=self.groups['real'][self.order[self.cursor]];pseudo=random.choice(self.groups['pseudo'])
+                    self.update(real,pseudo)
+                self.cursor+=1;self.step+=1
+                if self.cursor==len(self.order) or self.step==self.a.steps:
+                    self.epoch+=1;self.evaluate()
+                if self.step%1000==0 or self.step==self.a.steps:self.checkpoint()
+            self.plot();self.state['status']='training_completed_final_evaluation_pending';self.flush()
+            self.final_evaluation()
+        except BaseException:
+            self.state.update(status='failed_or_interrupted',error=traceback.format_exc());self.flush();raise

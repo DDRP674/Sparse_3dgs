@@ -1,0 +1,21 @@
+{
+  "scene": "DL3DV-2",
+  "slug": "dl3dv2",
+  "raw_source": "datasets/DL3DV-2/rgb",
+  "image_size_wh": [
+    256,
+    256
+  ],
+  "prepared_scene": "data/prepared/part1_B_v2/DL3DV-2",
+  "reference_cameras": "datasets/DL3DV-2/cameras.json",
+  "sparse_stride": 30,
+  "sparse_count": null,
+  "part2_sparse_run": "outputs/part2/dl3dv2/sparse/train",
+  "part2_sparse_evaluation": "outputs/part2/dl3dv2/sparse/eval",
+  "sampling_plan": "configs/paths/dl3dv2.json",
+  "methods": [
+    "original_linear",
+    "distributed_local",
+    "greedy"
+  ]
+}

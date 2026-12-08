@@ -1,0 +1,21 @@
+{
+  "scene": "Mip-NeRF360-bonsai",
+  "slug": "bonsai",
+  "raw_source": "datasets/Mip-NeRF360/bonsai",
+  "image_size_wh": [
+    780,
+    520
+  ],
+  "prepared_scene": "data/prepared/part1_B_v2/Mip-NeRF360-bonsai",
+  "reference_cameras": "data/prepared/part1_B_v2/Mip-NeRF360-bonsai/reference_cameras.json",
+  "sparse_stride": null,
+  "sparse_count": 9,
+  "part2_sparse_run": "outputs/part2/bonsai/sparse/train",
+  "part2_sparse_evaluation": "outputs/part2/bonsai/sparse/eval",
+  "sampling_plan": "configs/paths/bonsai.json",
+  "methods": [
+    "original_linear",
+    "distributed_local",
+    "greedy"
+  ]
+}

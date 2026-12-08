@@ -1,0 +1,25 @@
+{
+  "training_steps": 10000,
+  "per_image_loss": ".85 L1+.15(1-SSIM)",
+  "training_loss": ".5 mean(real)+.5 mean(pseudo)",
+  "densification": {
+    "from_step": 500,
+    "until_step": 10000,
+    "interval": 100,
+    "gradient_threshold": 0.0002,
+    "percent_dense": 0.01,
+    "min_opacity": 0.005,
+    "opacity_reset_interval": 3100,
+    "max_world_scale_fraction": 0.1,
+    "max_screen_radius": 20,
+    "split_children": 2,
+    "scale_shrink_factor": 1.6,
+    "gradient_sources": "both real and pseudo projected gradients, undo .5 weighting before stats; omit nonfinite pseudo derivatives"
+  },
+  "schedule_note": "500/100/threshold/percent/min-opacity from official defaults;3100 opacity reset from GSFixer scene launcher; local10k refinement schedule is project adaptation, not identical official global iteration numbers",
+  "optimizer": "same previously confirmed i3dgs SparseGaussianAdam rates and betas",
+  "cameras_intrinsics_exposure": "frozen",
+  "selection_eligibility": "only snapshots after an actual Gaussian split; zero-split models are invalid per user",
+  "selection": "Minimum class-balanced training objective after an actual split",
+  "checkpoint_every": 1000
+}

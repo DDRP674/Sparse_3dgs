@@ -1,0 +1,350 @@
+"""Class-normalized real/generated refinement with adaptive Gaussian density.
+
+Reuses the verified renderer, epoch evaluator and trajectory exporter. This is
+an i3dgs adaptation of the clone/split/prune strategy, not an exact GSFixer run.
+"""
+import argparse
+import copy
+import os
+import random
+import re
+import shutil
+import sys
+import time
+import traceback
+from pathlib import Path
+
+import numpy as np
+import torch
+import torch.nn.functional as F
+
+import train_closed_loop as core
+from densification import clone_split_prune
+
+ROOT=core.ROOT
+KEYS=core.KEYS
+
+
+def dynamic_load(path):
+    model=core.SceneModel.from_scene(str(path),argparse.Namespace(**core.read(core.BASE/'resolved_options.json')))
+    h=model.hierarchy;n=h.active_gaussians_count
+    assert n>0 and h.cpu_nodes_count==n
+    assert bool((h.active_gaussians['parent']['val'][:n]==-1).all())
+    for storage,count in [(h.active_gaussians,n),(h.gaussian_nodes,n)]:
+        for node in storage.values():
+            for field,tensor in list(node.items()):
+                if torch.is_tensor(tensor) and tensor.ndim:node[field]=tensor[:count].detach().clone()
+    h.active_gaussians_capacity=n;h.cpu_nodes_capacity=n
+    for k in KEYS:h.active_gaussians[k]['val'].requires_grad_(True);h.active_gaussians[k]['lr']=core.LR[k]
+    for k in model.keyframes:
+        for t in vars(k).values():
+            if torch.is_tensor(t):t.requires_grad_(False)
+    opt=core.SparseGaussianAdam({k:h.active_gaussians[k] for k in KEYS},betas=(.5,.99))
+    torch.cuda.empty_cache();return model,opt
+
+
+class DensityView(core.View):
+    def render(self,model):
+        xyz,op,dc,rest,scale,rot=model._prepare_render_params(False,1.)
+        screen=torch.zeros_like(xyz,requires_grad=torch.is_grad_enabled())
+        settings=core.GaussianRasterizationSettings(image_height=self.render_h,image_width=self.render_w,
+            tanfovx=self.render_w/(2*self.render_K[0,0]),tanfovy=self.render_h/(2*self.render_K[1,1]),bg=torch.zeros(3,device='cuda'),
+            scale_modifier=1.,projmatrix=self.P,sh_degree=model.active_sh_degree,campos=self.center,prefiltered=False,debug=False)
+        raw,_,_,radii=core.GaussianRasterizer(settings)(xyz,screen,torch.sigmoid(op),dc,rest,torch.exp(scale),F.normalize(rot,dim=-1),self.view)
+        if self.sensor_grid is not None:raw=F.grid_sample(raw[None],self.sensor_grid,mode='bilinear',padding_mode='zeros',align_corners=True)[0]
+        pred=(self.corr[:,:3]@raw.flatten(1)+self.corr[:,3:4]).reshape(3,self.output_h,self.output_w).clamp(0,1)
+        if torch.is_grad_enabled():self.screen=screen;self.radii=radii
+        return pred,radii>0
+
+
+core.load_model=dynamic_load
+core.View=DensityView
+
+
+class DenseTrainer(core.Trainer):
+    def __init__(self,args):
+        self.cfg=core.read(args.config);self.best=None;self.best_score=float('inf');self.best_step=None
+        self.num_clones=0;self.num_splits=0;self.num_pruned=0
+        original_resume=args.resume;args.resume=None
+        super().__init__(args)
+        args.resume=original_resume
+        self.state.update(type='part3_densified_retraining',topology='adaptive clone/split/prune; all active Gaussians stored as flat roots',
+            loss='.5*mean(real11 loss)+.5*mean(generated329 loss); per image .85L1+.15(1-SSIM)',
+            selection='minimum full class-balanced training objective after each epoch among checkpoints after an actual split; not validation/test selection',
+            loss_normalization='independent per-class mean; real and generated each contribute 1/2 regardless of cardinality',
+            configuration=str(args.config),configuration_sha256=core.sha(args.config),source_sha256=core.sha(__file__),
+            adaptation='GS clone/split/prune on i3dgs roots; accumulate unweighted projected gradients from both real and pseudo views',
+            training_finished_step=0)
+        shutil.copy2(__file__,self.out/'train_densified.py.snapshot')
+        shutil.copy2(Path(__file__).with_name('densification.py'),self.out/'densification.py.snapshot')
+        shutil.copy2(args.config,self.out/'resolved_config.json')
+        paths=[Path(__file__),Path(core.__file__),Path(__file__).with_name('densification.py'),core.GS/'utils/loss_utils.py',core.GS/'utils/image_utils.py',core.GS/'lpipsPyTorch/modules/lpips.py']
+        self.state['source_files_sha256']={str(p.relative_to(ROOT)):core.sha(p) for p in paths}
+        cache=Path(torch.hub.get_dir())/'checkpoints'
+        self.state['metric_weights_sha256']={p.name:core.sha(p) for p in cache.glob('*vgg*') if p.is_file()}
+        self.state['environment'].update(hostname=os.uname().nodename,cpu_count=os.cpu_count())
+        centers=np.stack([v.center.cpu().numpy() for v in self.groups['real']]);self.extent=float(np.linalg.norm(centers-centers.mean(0),axis=1).max()*1.1)
+        assert self.extent>0;self.state['scene_extent']=self.extent
+        self.reset_stats()
+        if args.resume:
+            saved=torch.load(args.resume/'resume.pt',weights_only=False)
+            assert saved['manifest_sha256']==self.state['manifest_sha256']
+            self.restore(saved['current'],restore_rng=True)
+            self.best=saved['best'];self.best_score=saved['best_score'];self.best_step=saved['best_step']
+            self.times.update(saved['timings_seconds']);self.start-=saved['cumulative_wall_seconds']
+            self.curve=[__import__('json').loads(line) for line in (args.resume.parents[1]/'curve.jsonl').read_text().splitlines()]
+            self.curve=[r for r in self.curve if r['global_step']<=self.step]
+            for row in self.curve:core.append(self.out/'curve.jsonl',row)
+            self.state['resume_from']=str(args.resume.resolve())
+        self.flush()
+
+    def reset_stats(self):
+        n=self.model.hierarchy.active_gaussians_count
+        self.grad_sum=torch.zeros(n,device='cuda');self.grad_count=torch.zeros(n,device='cuda');self.max_radii=torch.zeros(n,device='cuda')
+
+    def snapshot(self):
+        core.sync()
+        h=self.model.hierarchy
+        return dict(nodes={k:{f:t.detach().cpu().clone() for f,t in d.items() if torch.is_tensor(t)} for k,d in h.active_gaussians.items()},
+            gaussian_count=h.active_gaussians_count,grad_sum=self.grad_sum.cpu().clone(),grad_count=self.grad_count.cpu().clone(),max_radii=self.max_radii.cpu().clone(),
+            step=self.step,epoch=self.epoch,order=self.order.copy(),cursor=self.cursor,python_rng=random.getstate(),numpy_rng=np.random.get_state(),
+            torch_rng=torch.get_rng_state(),cuda_rng=torch.cuda.get_rng_state_all(),
+            fallback_events=self.state['gradient_fallback_events'],fallback_gaussians=self.state['gradient_fallback_gaussian_updates'],
+            density_totals=dict(clones=self.num_clones,splits=self.num_splits,pruned=self.num_pruned))
+
+    def restore(self,snapshot,restore_rng=False):
+        h=self.model.hierarchy
+        for key,d in snapshot['nodes'].items():
+            for field,tensor in d.items():h.active_gaussians[key][field]=tensor.to('cuda').detach().clone()
+            if key in KEYS:h.active_gaussians[key]['val'].requires_grad_(True)
+        h.active_gaussians_count=snapshot['gaussian_count'];h.active_gaussians_capacity=snapshot['gaussian_count'];h.cpu_nodes_count=0
+        for name in ('parent','children','id_in_hierarchy'):h.active_gaussians[name]['val'].fill_(-1)
+        self.opt.params={k:h.active_gaussians[k] for k in KEYS}
+        self.grad_sum=snapshot['grad_sum'].cuda();self.grad_count=snapshot['grad_count'].cuda();self.max_radii=snapshot['max_radii'].cuda()
+        self.step=snapshot['step'];self.epoch=snapshot['epoch'];self.order=snapshot['order'].copy();self.cursor=snapshot['cursor']
+        self.state['gradient_fallback_events']=snapshot['fallback_events'];self.state['gradient_fallback_gaussian_updates']=snapshot['fallback_gaussians']
+        self.num_clones=snapshot['density_totals']['clones'];self.num_splits=snapshot['density_totals']['splits'];self.num_pruned=snapshot['density_totals']['pruned']
+        if restore_rng:
+            random.setstate(snapshot['python_rng']);np.random.set_state(snapshot['numpy_rng']);torch.set_rng_state(snapshot['torch_rng']);torch.cuda.set_rng_state_all(snapshot['cuda_rng'])
+
+    def update(self,real,pseudo):
+        self.opt.zero_grad();visible=None;real_grad={};stats=[]
+        for group,v in [('real',real),('pseudo',pseudo)]:
+            pred,vis=v.render(self.model);loss,_,_=self.loss(pred,v.target)
+            assert bool(torch.isfinite(loss)),(group,v.name)
+            (.5*loss).backward();visible=vis if visible is None else visible|vis
+            if group=='real':
+                for k in KEYS:
+                    grad=self.opt.params[k]['val'].grad
+                    if grad is None or not bool(torch.isfinite(grad).all()):
+                        self.capture_incident(group,real,pseudo)
+                        raise FloatingPointError(f'Nonfinite real gradient: {k}; step {self.step}; view {real.name}')
+                    real_grad[k]=grad.detach().clone()
+            screen_grad=v.screen.grad
+            assert screen_grad is not None
+            g=torch.linalg.vector_norm(screen_grad[:,:2],dim=-1)/.5
+            valid=vis & torch.isfinite(g)
+            stats.append((g.detach(),valid.detach(),v.radii.detach()))
+        n=self.model.hierarchy.active_gaussians_count;bad=torch.zeros(n,device='cuda',dtype=torch.bool)
+        for k in KEYS:bad|=~torch.isfinite(self.opt.params[k]['val'].grad).reshape(n,-1).all(1)
+        if bool(bad.any()):
+            for k in KEYS:self.opt.params[k]['val'].grad[bad]=real_grad[k][bad]
+            ids=bad.nonzero().flatten().cpu().tolist()
+            core.append(self.out/'gradient_fallback_events.jsonl',dict(time=core.now(),update_number=self.step+1,real=real.name,pseudo=pseudo.name,affected_count=len(ids),affected_gaussian_indices=ids,
+                method='retain real gradient; omit pseudo derivative for entire affected Gaussian'))
+            self.state['gradient_fallback_events']+=1;self.state['gradient_fallback_gaussian_updates']+=len(ids)
+        for index,(g,valid,radii) in enumerate(stats):
+            if index==1:valid=valid & ~bad
+            self.grad_sum[valid]+=g[valid];self.grad_count[valid]+=1
+            self.max_radii=torch.maximum(self.max_radii,radii.float())
+        self.opt.step(visible,n)
+
+    def capture_incident(self,group,real,pseudo):
+        core.write(self.out/'gradient_incident.json',dict(group=group,global_step=self.step,real=real.name,pseudo=pseudo.name))
+        torch.save(self.snapshot(),self.out/'gradient_incident.pt')
+
+    @torch.no_grad()
+    def adapt_density(self):
+        cfg=self.cfg['densification'];step=self.step
+        if not(cfg['from_step']<step<cfg['until_step']):return
+        if step%cfg['interval']==0:
+            with self.stage('density_adaptation'):
+                h=self.model.hierarchy;old=h.active_gaussians_count
+                average=self.grad_sum/self.grad_count.clamp_min(1)
+                selected=(average>=cfg['gradient_threshold']) & (self.grad_count>0)
+                scale=h.active_gaussians['scaling']['val'].detach().exp().max(1).values
+                small=scale<=cfg['percent_dense']*self.extent
+                info=clone_split_prune(h,selected & small,selected & ~small,torch.zeros_like(selected))
+                opacity=h.active_gaussians['opacity']['val'].sigmoid().flatten()
+                prune=opacity<cfg['min_opacity']
+                if step>cfg['opacity_reset_interval']:
+                    prune|=h.active_gaussians['scaling']['val'].exp().max(1).values>cfg['max_world_scale_fraction']*self.extent
+                    # Radius history of surviving originals; new children have fresh history.
+                    keep_old=~(selected & ~small)
+                    radii=torch.cat((self.max_radii[keep_old],torch.zeros(info['clone_count']+info['split_child_count'],device='cuda')))
+                    prune|=radii>cfg['max_screen_radius']
+                if int((~prune).sum())==0:raise RuntimeError('Pruning would remove every Gaussian; stopped without altering the protocol')
+                pruned=int(prune.sum())
+                if pruned:clone_split_prune(h,torch.zeros_like(prune),torch.zeros_like(prune),prune)
+                self.num_clones+=info['clone_count'];self.num_splits+=info['split_parent_count'];self.num_pruned+=pruned
+                self.reset_stats();torch.cuda.empty_cache()
+                row=dict(step=step,before=old,after=h.active_gaussians_count,clone_count=info['clone_count'],split_parent_count=info['split_parent_count'],split_children=info['split_child_count'],pruned=pruned)
+                core.append(self.out/'densification.jsonl',row);self.state['last_density_change']=row
+                print('Density:',row,flush=True)
+        if step%cfg['opacity_reset_interval']==0:
+            with self.stage('opacity_reset'):
+                node=self.model.hierarchy.active_gaussians['opacity'];value=node['val'].sigmoid().clamp(max=.01)
+                node['val'].copy_(torch.logit(value));node['exp_avg'].zero_();node['exp_avg_sq'].zero_()
+                core.append(self.out/'opacity_resets.jsonl',dict(step=step,maximum_opacity=.01))
+
+    @torch.no_grad()
+    def evaluate(self):
+        start=time.perf_counter();results={};per_view={}
+        with self.stage('epoch_evaluation'):
+            for group,views in self.groups.items():
+                rows=[]
+                for v in views:
+                    pred,_=v.render(self.model);loss,l1,ss=self.loss(pred,v.target)
+                    rows.append(dict(name=v.name,loss=float(loss),L1=float(l1),SSIM=float(ss)))
+                results[group]={k:float(np.mean([r[k] for r in rows])) for k in ('loss','L1','SSIM')};per_view[group]=rows
+        if self.step==0:
+            base=core.read(core.EVAL/'summary.json')
+            assert abs(results['real']['loss']-base['train']['loss'])<1e-5
+            assert abs(results['test']['loss']-base['test']['loss'])<1e-5
+        score=.5*(results['real']['loss']+results['pseudo']['loss'])
+        training_seconds=sum(self.times.get(k,0) for k in ('optimization','density_adaptation','opacity_reset'))
+        row=dict(round=1,epoch=self.epoch,global_step=self.step,checkpoint=f'R1_step{self.step:06d}',
+            optimization_seconds=self.times.get('optimization',0),training_seconds=training_seconds,
+            evaluation_seconds=time.perf_counter()-start,wall_seconds=time.perf_counter()-self.start,
+            counts={k:len(v) for k,v in self.groups.items()},class_balanced_loss=score,**results)
+        core.append(self.out/'curve.jsonl',row);core.append(self.out/'per_view_loss.jsonl',dict(global_step=self.step,epoch=self.epoch,sets=per_view))
+        self.curve.append(row);self.state['last_evaluation']=row;self.state['training_seconds']=training_seconds
+        n=self.model.hierarchy.active_gaussians_count
+        core.append(self.out/'selection.jsonl',dict(global_step=self.step,epoch=self.epoch,real_mean_loss=row['real']['loss'],pseudo_mean_loss=row['pseudo']['loss'],class_balanced_loss=score,gaussians=n))
+        if self.step>0 and self.num_splits>0 and score<self.best_score:
+            with self.stage('best_candidate_cpu_snapshot'):
+                self.best=self.snapshot();self.best_score=score;self.best_step=self.step
+        self.state.update(best_score=self.best_score if self.best is not None else None,best_step=self.best_step,gaussian_count=n,
+            cloned_gaussians=self.num_clones,split_parents=self.num_splits,pruned_gaussians=self.num_pruned)
+        self.flush()
+        print(f'R1 step {self.step}/{self.a.steps} epoch {self.epoch} | real {results["real"]["loss"]:.6f} test {results["test"]["loss"]:.6f} pseudo {results["pseudo"]["loss"]:.6f} balanced {score:.6f} | Gaussians {n}',flush=True)
+        if self.epoch%10==0 or self.step==self.a.steps:self.plot()
+
+    def preflight(self):
+        super().preflight();self.reset_stats()
+
+    def plot(self):
+        import matplotlib;matplotlib.use('Agg')
+        import matplotlib.pyplot as plt
+        fig,axes=plt.subplots(1,2,figsize=(14,4.5))
+        for ax,field,label in zip(axes,['global_step','training_seconds'],['Optimization steps','Training wall time (s), including density updates; excluding evaluation']):
+            x=[r[field] for r in self.curve]
+            for group,title in [('real','real train (11)'),('pseudo','generated train (329)'),('test','heldout test (39)')]:
+                ax.plot(x,[r[group]['loss'] for r in self.curve],label=title)
+            ax.plot(x,[.5*(r['real']['loss']+r['pseudo']['loss']) for r in self.curve],label='class-balanced training objective',linewidth=2)
+            if self.best_step is not None:
+                selected=next((r for r in self.curve if r['global_step']==self.best_step),None)
+                if selected is not None:ax.axvline(selected[field],color='black',linestyle='--',alpha=.5,label='selected minimum after split')
+            ax.set(xlabel=label,ylabel='Loss: .85 L1 + .15 (1-SSIM)');ax.grid(alpha=.2);ax.legend()
+        fig.tight_layout();fig.savefig(self.out/'loss_curves.png',dpi=150);plt.close(fig)
+
+    def checkpoint(self,name=None,delivery=False):
+        # Space-only wait; no dropped update or scientific configuration change.
+        required=2*1024**3
+        while shutil.disk_usage(self.out).free<required:
+            self.state.update(status='waiting_for_disk',disk_required_bytes=required,disk_free_bytes=shutil.disk_usage(self.out).free)
+            self.flush();print('Waiting for disk space before checkpoint; need 2 GiB free',flush=True);time.sleep(30)
+        self.state['status']='running'
+        name=name or f'R1_step{self.step:06d}'
+        dest=self.out/'checkpoints'/name;tmp=dest.with_name(name+'.writing');tmp.mkdir(parents=True)
+        with self.stage('checkpoint_save_and_readback'):
+            self.model.hierarchy.save_ply(str(tmp/'hierarchy.ply'));shutil.copy2(ROOT/self.man['baseline']/'metadata.json',tmp/'metadata.json')
+            payload=dict(current=self.snapshot(),best=self.best,best_score=self.best_score,best_step=self.best_step,
+                manifest_sha256=self.state['manifest_sha256'],timings_seconds=self.times.copy(),cumulative_wall_seconds=time.perf_counter()-self.start,
+                config=self.cfg,optimizer='i3dgs SparseGaussianAdam',betas=self.opt.betas,eps=self.opt.eps)
+            torch.save(payload,tmp/'resume.pt');loaded=torch.load(tmp/'resume.pt',weights_only=False)
+            for key in KEYS:
+                for field in ('val','exp_avg','exp_avg_sq'):
+                    assert torch.equal(payload['current']['nodes'][key][field],loaded['current']['nodes'][key][field])
+            check,checkopt=dynamic_load(tmp)
+            with torch.no_grad():
+                for group in ('real','test','pseudo'):
+                    v=self.groups[group][0];a,_=v.render(self.model);b,_=v.render(check);core.checked_render_repeatability(a,b)
+            assert check.hierarchy.active_gaussians_count==self.model.hierarchy.active_gaussians_count
+            del check,checkopt;torch.cuda.empty_cache()
+            core.write(tmp/'validation.json',dict(passed=True,gaussian_count=self.model.hierarchy.active_gaussians_count,optimizer_readback_equal=True,three_view_render_reload_equal=True))
+            os.replace(tmp,dest)
+        self.videos(name)
+        if not delivery:
+            self.retained.append(dest)
+            while len(self.retained)>2:self.delete_checkpoint(self.retained.pop(0),'latest+previous retention after readback and all7 previews')
+        self.state['latest_checkpoint']=str(dest.relative_to(ROOT));self.flush();return dest
+
+    def finish(self):
+        terminal_step=self.step;endpoint=self.out/'checkpoints'/f'R1_step{self.step:06d}'
+        training_totals=dict(clones=self.num_clones,split_parents=self.num_splits,pruned=self.num_pruned,
+            gaussian_count=self.model.hierarchy.active_gaussians_count,
+            fallback_events=self.state['gradient_fallback_events'],fallback_gaussian_updates=self.state['gradient_fallback_gaussian_updates'])
+        assert self.best is not None, 'No eligible model with an actual Gaussian split was produced; refusing to report a fixed-topology replacement'
+        if self.best_step==terminal_step:selected=endpoint
+        else:
+            with self.stage('restore_best_candidate'):self.restore(self.best)
+            selected=self.checkpoint(f'R1_best_step{self.step:06d}',delivery=True)
+        # Reuse the independent final evaluator without hiding the selected step.
+        expected=self.out/'checkpoints'/f'R1_step{self.step:06d}'
+        if expected!=selected:
+            assert not expected.exists();expected.symlink_to(selected.name,target_is_directory=True)
+        self.retained=[]  # clean explicitly after both final readback and selected evaluation
+        super().final_evaluation()
+        if expected!=selected:expected.unlink()
+        summary=core.read(self.out/'final/summary.json');summary.update(checkpoint=str(selected.relative_to(ROOT)),selected_step=self.best_step,training_finished_step=terminal_step,
+            selection_criterion='minimum .5*(mean real11 loss+mean pseudo329 loss), evaluated after every epoch after an actual split',selection_score=self.best_score,
+            selected_gaussian_count=self.model.hierarchy.active_gaussians_count,adaptive_density=True,full_budget_training_totals=training_totals)
+        core.write(self.out/'final/summary.json',summary)
+        for p in (self.out/'checkpoints').iterdir():
+            if p.is_dir() and p not in (selected,endpoint):self.delete_checkpoint(p,'completed independent selected-model evaluation; retain best and fixed endpoint')
+        self.state.update(global_step=terminal_step,training_finished_step=terminal_step,selected_step=self.best_step,selected_checkpoint=str(selected.relative_to(ROOT)),
+            status='completed',best_score=self.best_score,finished_at=core.now(),full_budget_training_totals=training_totals)
+        self.step=terminal_step
+        text=(self.out/'README.md').read_text()
+        header=f'11张真实图 + 329张修复图；固定相机/曝光，允许高斯克隆、分裂和剪枝。训练预算{terminal_step:,}步；以两类归一化平均loss选择第{self.best_step}步模型，无测试选模。'
+        if self.a.steps!=10000:header+='本次为工程探针，不作为正式实验。'
+        text=re.sub(r'11张原始真实图[^\n]*',header,text,count=1)
+        text+=f'\n## 模型选择与增密\n\n以全部真实图平均loss与全部修复图平均loss各占一半选模，最佳步数{self.best_step}，loss={self.best_score:.8f}，最终选中高斯数{self.model.hierarchy.active_gaussians_count}。这属于训练目标选模，不是验证集选模。测试RGB不反馈优化或选模。\n\n详见 selection.jsonl、densification.jsonl、resolved_config.json。最终保留最佳模型和固定10000步终点，若相同则只存一份。候选最佳状态在CPU内存中更新，并随周期恢复点一并持久化；候选本身不逐epoch生成独立模型文件。\n'
+        density=self.out/'densification.jsonl'
+        if density.exists():
+            import matplotlib;matplotlib.use('Agg')
+            import matplotlib.pyplot as plt
+            rows=[__import__('json').loads(line) for line in density.read_text().splitlines()]
+            fig,ax=plt.subplots(figsize=(9,3.5));ax.plot([0]+[r['step'] for r in rows],[rows[0]['before']]+[r['after'] for r in rows])
+            ax.set(xlabel='Optimization steps',ylabel='Active Gaussians');ax.grid(alpha=.2);fig.tight_layout();fig.savefig(self.out/'gaussian_count.png',dpi=150);plt.close(fig)
+            text+='\n![实际高斯数量变化](gaussian_count.png)\n'
+        (self.out/'README.md').write_text(text)
+        self.state['final_delivery_complete']=True
+        self.flush()
+
+    def run(self):
+        try:
+            if not self.a.resume:self.preflight()
+            if self.a.preflight_only:self.state['status']='preflight_passed';self.flush();return
+            self.state['status']='running'
+            if not self.a.resume:self.evaluate()
+            while self.step<self.a.steps:
+                if self.cursor==len(self.order):self.order=list(range(len(self.groups['real'])));random.shuffle(self.order);self.cursor=0
+                with self.stage('optimization'):
+                    self.update(self.groups['real'][self.order[self.cursor]],random.choice(self.groups['pseudo']))
+                self.cursor+=1;self.step+=1;self.adapt_density()
+                if self.cursor==len(self.order) or self.step==self.a.steps:self.epoch+=1;self.evaluate()
+                if self.step%1000==0 or self.step==self.a.steps:self.checkpoint()
+            self.plot();self.state['training_finished_step']=self.step;self.finish()
+        except BaseException:
+            self.state.update(status='failed_or_interrupted',error=traceback.format_exc());self.flush();raise
+
+
+def main():
+    p=argparse.ArgumentParser();p.add_argument('--manifest',type=Path,required=True);p.add_argument('--out',type=Path,required=True)
+    p.add_argument('--config',type=Path,required=True);p.add_argument('--steps',type=int,default=10000)
+    p.add_argument('--resume',type=Path);p.add_argument('--preflight-only',action='store_true');a=p.parse_args()
+    DenseTrainer(a).run()
+
+if __name__=='__main__':main()
